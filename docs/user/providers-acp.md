@@ -1,8 +1,15 @@
 # ACP providers
 
-T3 Code can run any coding agent from the official [ACP Registry](https://agentclientprotocol.com/get-started/registry) or any local ACP-compatible command. Enable built-in providers such as Codex, Claude, Grok Build, OpenCode, Pi, and Antigravity directly in **Settings → Providers**.
+T3 Code can run any coding agent from the official [ACP Registry](https://agentclientprotocol.com/get-started/registry) or any local ACP-compatible command. Enable built-in providers such as Codex, Claude, GitHub Copilot, Grok Build, OpenCode, Pi, and Antigravity directly in **Settings → Providers**.
 
 T3 Code negotiates ACP v2 preview when supported and falls back to ACP v1 automatically. For `claude-agent-acp`, set `CLAUDE_AGENT_ACP_EXPERIMENTAL_V2=0` in the instance's environment overrides if you need ACP v1.
+
+## GitHub Copilot
+
+Install [GitHub Copilot CLI](https://docs.github.com/copilot/how-tos/use-copilot-agents/use-copilot-cli), enable **GitHub Copilot** in **Settings → Providers**, and sign in there (or run `copilot login` on the environment's machine). T3 uses the CLI's own credential store. If the CLI isn't on the server's `PATH`, set **Binary path**; on Windows, T3 finds the native `copilot.exe` behind an npm-installed `copilot` command (an explicit override must point at `copilot.exe`, not `copilot.cmd`).
+
+- **GitHub Enterprise Cloud (data residency)**: Set **GitHub host** to your hostname only (for example `example.ghe.com`) before signing in; T3 uses it for login and requests. The terminal equivalent is `copilot login --host https://example.ghe.com`. GitHub Enterprise Server is not supported by Copilot CLI.
+- **Multiple instances** share the CLI login unless you isolate them with the CLI's own configuration.
 
 ## Add an agent
 

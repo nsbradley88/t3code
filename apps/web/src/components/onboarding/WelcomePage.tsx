@@ -115,6 +115,7 @@ import { ScrollArea } from "../ui/scroll-area";
 import { SidebarInset } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { OnboardingCopilotSetup } from "./OnboardingCopilotSetup";
 import { cn } from "../../lib/utils";
 import { formatRelativeTime } from "../../timestampFormat";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -467,6 +468,7 @@ const isImportSource = Schema.is(AgentSessionSource);
 const revealOnMount = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
 
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
+const COPILOT_DRIVER_KIND = ProviderDriverKind.make("copilot");
 
 function AgentsSection({
   environmentId,
@@ -492,6 +494,7 @@ function AgentsSection({
   const [moreOpen, setMoreOpen] = useState<boolean | null>(null);
   const [addingProvider, setAddingProvider] = useState(false);
   const [codexSetupId, setCodexSetupId] = useState<ProviderInstanceId | null>(null);
+  const [copilotSetupId, setCopilotSetupId] = useState<ProviderInstanceId | null>(null);
   const [cliTerminalFor, setCliTerminalFor] = useState<ProviderInstanceId | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the environment to refresh its provider list when the environment changes
@@ -530,6 +533,11 @@ function AgentsSection({
   });
   // Once the card closes, a later status change does not reopen it and move the page.
   if (listedCodex !== undefined && codexSetupProvider === null) setCodexSetupId(null);
+
+  const copilotSetupProvider =
+    copilotSetupId === null
+      ? undefined
+      : providers?.find((provider) => provider.instanceId === copilotSetupId);
 
   const openTerminal = (provider: ServerProvider) => {
     if (
@@ -638,6 +646,21 @@ function AgentsSection({
           aria-label={gt`Set up: ${{ agent: name }}`}
           aria-expanded={open}
           onClick={() => setCodexSetupId(open ? null : provider.instanceId)}
+        >
+          <T>Set up</T>
+        </Button>
+      );
+    }
+    // Copilot's card sets the GitHub host before its sign-in, which an Enterprise account needs.
+    if (provider.driver === COPILOT_DRIVER_KIND && state !== "ready") {
+      const open = copilotSetupId === provider.instanceId;
+      return (
+        <Button
+          size="xs"
+          variant="outline"
+          aria-label={gt`Set up: ${{ agent: name }}`}
+          aria-expanded={open}
+          onClick={() => setCopilotSetupId(open ? null : provider.instanceId)}
         >
           <T>Set up</T>
         </Button>
@@ -759,6 +782,16 @@ function AgentsSection({
             onUseCliChange={(useCli) =>
               setCliTerminalFor(useCli ? codexSetupProvider.instanceId : null)
             }
+          />
+        </div>
+      ) : null}
+      {copilotSetupProvider !== undefined ? (
+        <div key={copilotSetupProvider.instanceId} ref={revealOnMount} className="mt-2">
+          <OnboardingCopilotSetup
+            environmentId={environmentId}
+            environmentLabel={label}
+            provider={copilotSetupProvider}
+            serverConfig={serverConfig}
           />
         </div>
       ) : null}
