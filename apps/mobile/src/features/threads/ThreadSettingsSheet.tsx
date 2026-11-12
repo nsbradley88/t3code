@@ -131,6 +131,7 @@ import type { MessageResolver } from "../../i18n/messages";
 const PRIMARY_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
   "claudeAgent",
   "codex",
+  "copilot",
   "antigravity",
 ]);
 /** Keep measured size changes stable; let catalog mutations return underflowing filtered lists to the top. */
