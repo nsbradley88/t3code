@@ -11,6 +11,10 @@ Install [GitHub Copilot CLI](https://docs.github.com/copilot/how-tos/use-copilot
 - **GitHub Enterprise Cloud (data residency)**: Set **GitHub host** to your hostname only (for example `example.ghe.com`) before signing in; T3 uses it for login and requests. The terminal equivalent is `copilot login --host https://example.ghe.com`. GitHub Enterprise Server is not supported by Copilot CLI.
 - **Multiple instances** share the CLI login unless you isolate them with the CLI's own configuration.
 
+Messages you send while Copilot is working wait until its turn ends, because
+interrupting Copilot also stops the background agents it started. Copilot's
+subagents cannot be stopped one at a time.
+
 ## Add an agent
 
 - **From the ACP Registry**: Open **Settings → Providers → Add provider → Show more**, search for an agent compatible with your server, click **Add**, and complete sign-in. Registry agents are third-party code—review an agent's source and license before adding it.
