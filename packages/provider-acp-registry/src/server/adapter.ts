@@ -19,6 +19,7 @@ import {
   isCopilotLostSessionError,
   makeCopilotSubagentRouting,
 } from "./copilotAcp.ts";
+import { copilotProposedPlanFilePath, copilotRuntimeModeForSessionMode } from "./copilotModes.ts";
 import { prefersHttpMcpTransport } from "./mcpTransport.ts";
 import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
@@ -279,6 +280,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
             supportsSubagents: true,
             emitsSubagentLifecycle: true,
           },
+          planning: { ...AcpProviderCapabilitiesV2.planning, emitsProposedPlan: true },
         }
       : AcpProviderCapabilitiesV2,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
@@ -355,6 +357,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           alwaysSetModel: true,
         }),
     mcpOverHttp: useHttpMcpServers,
+    ...(isCopilot
+      ? {
+          runtimeModeForSessionMode: copilotRuntimeModeForSessionMode,
+          proposedPlanFilePath: copilotProposedPlanFilePath,
+        }
+      : {}),
     makeRuntime: options.makeRuntime ?? makeAcpRegistryRuntime(runtimeOptions, catalog),
     ...(runtimeCoordinator === undefined
       ? {}
