@@ -68,6 +68,12 @@ export interface SubscriptionUsageSnapshot {
   }>;
 }
 
+const WIDGET_PROVIDERS = {
+  codex: { name: "Codex", kind: "codex" },
+  claudeAgent: { name: "Claude", kind: "claude" },
+  copilot: { name: "Copilot", kind: "copilot" },
+} as const;
+
 // Snapshots expire after 15 minutes; suspended refresh requires a separate authenticated transport.
 const SNAPSHOT_MAX_AGE = 15 * 60_000;
 export const WIDGET_REFRESH_INTERVAL = 5 * 60_000;
@@ -215,19 +221,19 @@ function subscriptionUsageProps(
 ): SubscriptionUsageSnapshot {
   const pools = collectLimitPools(accounts, now);
   const checked = accounts
-    .filter((account) => account.driver === "codex" || account.driver === "claudeAgent")
+    .filter((account) => Object.hasOwn(WIDGET_PROVIDERS, account.driver))
     .map((account) => Date.parse(account.limits.checkedAt));
   return {
     checkedAt: checked.length > 0 && checked.every(Number.isFinite) ? Math.min(...checked) : 0,
-    providers: (["codex", "claudeAgent"] as const)
+    providers: (Object.keys(WIDGET_PROVIDERS) as Array<keyof typeof WIDGET_PROVIDERS>)
       .filter(
         (driver) =>
           configuredDrivers.has(driver) || accounts.some((account) => account.driver === driver),
       )
       .map((driver) => {
         const pool = pools.find((candidate) => candidate.driver === driver);
-        const name = driver === "codex" ? "Codex" : "Claude";
-        const kind = driver === "codex" ? "codex" : "claude";
+        const name = WIDGET_PROVIDERS[driver].name;
+        const kind = WIDGET_PROVIDERS[driver].kind;
         const colors = { light: providerColors("light")[kind], dark: providerColors("dark")[kind] };
         if (!pool)
           return {

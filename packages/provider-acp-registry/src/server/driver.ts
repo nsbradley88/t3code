@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
@@ -67,6 +68,8 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistryAuth from "./auth.ts";
 import * as AcpRegistryAuthenticationState from "./authenticationState.ts";
+import { copilotUsageReader } from "./copilotUsage.ts";
+import { readCopilotAccount, type CopilotAccount } from "./copilotUsageLimits.ts";
 import {
   acpRegistryCurrentModelOptions,
   acpRegistryModelsToDiscover,
@@ -608,6 +611,7 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
 export type AcpRegistryDriverEnv =
   | AcpRegistryAdapterV2DriverEnv
   | Digest.Digest
+  | HttpClient.HttpClient
   | ProviderHost.ProviderHost;
 
 function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
@@ -657,6 +661,7 @@ function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
     const path = yield* Path.Path;
     const hostEnvironment = yield* HostProcess.Environment;
     const host = yield* ProviderHost.ProviderHost;
+    const httpClient = yield* HttpClient.HttpClient;
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -737,6 +742,16 @@ function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
       return builtIn.length === 0 || (builtIn.length === 1 && builtIn[0]?.slug === "default");
     };
     const clearLearnedModels = learnedModelOptions.clear;
+    const readAccount =
+      DRIVER_KIND === "copilot"
+        ? readCopilotAccount(processEnvironment).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(HttpClient.HttpClient, httpClient),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          )
+        : undefined;
+    const account = yield* Ref.make<CopilotAccount | undefined>(undefined);
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
       input: ServerProvider,
     ) {
@@ -745,13 +760,24 @@ function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
         yield* Ref.set(lastAcceptedCatalog, null);
       }
       if (input.installed) yield* learnedModelOptions.setVersion(input.version);
-      const provider =
+      const authenticated =
         input.enabled &&
         input.installed &&
         input.auth.status === "unknown" &&
         (yield* confirmedAuthentication.get)
           ? { ...input, auth: { ...input.auth, status: "authenticated" as const } }
           : input;
+      const currentAccount = yield* Ref.get(account);
+      const provider =
+        currentAccount === undefined
+          ? authenticated
+          : {
+              ...authenticated,
+              ...(currentAccount.plan && authenticated.auth.status !== "unauthenticated"
+                ? { auth: { ...authenticated.auth, label: currentAccount.plan } }
+                : {}),
+              usageLimits: currentAccount.usageLimits,
+            };
       const withAcceptedFallback = Effect.fnUntraced(function* (candidate: ServerProvider) {
         const learned = yield* learnedModelOptions.get;
         const accepted = yield* Ref.get(lastAcceptedCatalog);
@@ -801,6 +827,11 @@ function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
               : provider,
           ),
         ),
+      ),
+      Effect.tap((provider) =>
+        readAccount !== undefined && provider.enabled && provider.installed
+          ? readAccount.pipe(Effect.flatMap((next) => Ref.set(account, next)))
+          : Effect.void,
       ),
       Effect.flatMap(withLiveRuntimeState),
     );
@@ -1006,6 +1037,14 @@ function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
+      ...(readAccount === undefined
+        ? {}
+        : {
+            checkUsageLimits: readAccount.pipe(
+              Effect.tap((next) => Ref.set(account, next)),
+              Effect.map((next) => next.usageLimits),
+            ),
+          }),
       enrichSnapshot: Effect.fn("enrichSnapshot")(function* ({
         snapshot,
         getSnapshot,
@@ -1409,11 +1448,14 @@ export const AcpRegistryDriver = makeAcpProviderDriver(
   true,
 );
 
-export const CopilotDriver = makeAcpProviderDriver(
-  ProviderDriverKind.make("copilot"),
-  "GitHub Copilot",
-  CopilotSettings,
-  true,
-  false,
-  resolveCopilotEnvironment,
-);
+export const CopilotDriver: ProviderDriver<CopilotSettings, AcpRegistryDriverEnv, Path.Path> = {
+  ...makeAcpProviderDriver(
+    ProviderDriverKind.make("copilot"),
+    "GitHub Copilot",
+    CopilotSettings,
+    true,
+    false,
+    resolveCopilotEnvironment,
+  ),
+  usage: copilotUsageReader,
+};
