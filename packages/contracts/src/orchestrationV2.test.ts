@@ -27,6 +27,7 @@ import {
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
   withMessageSenderNote,
+  supportsNativeSubagentStop,
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
@@ -752,5 +753,13 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+});
+
+describe("supportsNativeSubagentStop", () => {
+  it("covers the drivers whose adapters stop a single native subagent", () => {
+    expect(supportsNativeSubagentStop("claudeAgent")).toBe(true);
+    expect(supportsNativeSubagentStop("copilot")).toBe(true);
+    expect(supportsNativeSubagentStop("codex")).toBe(false);
   });
 });
