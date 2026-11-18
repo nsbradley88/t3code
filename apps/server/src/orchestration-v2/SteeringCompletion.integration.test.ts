@@ -2350,6 +2350,62 @@ it.effect("an agent's automatic send steers past another sender's queued message
   }),
 );
 
+// A busy thread that keeps receiving agent messages stayed in one turn for hours: each auto
+// send steered past the queued work, so the queue never drained.
+it.effect.each([
+  { label: "an operator's queued message", createdBy: "user", explicitQueue: false },
+  { label: "another agent's explicitly queued run", createdBy: "agent", explicitQueue: true },
+] as const)("an agent's automatic send queues behind $label", ({ createdBy, explicitQueue }) =>
+  Effect.gen(function* () {
+    const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      `agent-auto-send-behind-${createdBy}`,
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const active = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.status === "running",
+      )!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-queued"),
+        threadId,
+        messageId: MessageId.make("message:queued"),
+        text: "queued",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        ...(explicitQueue ? { explicitQueue: true as const } : {}),
+        createdBy,
+        creationSource: createdBy === "user" ? "web" : "mcp",
+        ...(createdBy === "agent" ? { senderThreadId: ThreadId.make("thread:sender-a") } : {}),
+      });
+      yield* worker.drain();
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-auto"),
+        threadId,
+        messageId: MessageId.make("message:auto"),
+        text: "auto",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: active.id },
+        deliveryIntent: "auto",
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: ThreadId.make("thread:sender-c"),
+      });
+      yield* worker.drain();
+
+      assert.lengthOf(started, 1);
+      assert.deepEqual(steered, []);
+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      assert.lengthOf(queued, 2);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 // regression: #33454 a steer that restarts a completion wake run left its cohort claimed forever
 const restartCompletionWake = Effect.fn("restartCompletionWake")(function* (
   harness: Pick<
