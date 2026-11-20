@@ -1117,7 +1117,7 @@ function followsCurrentConversation(
   );
 }
 
-function queuedRunModelSelection(
+export function queuedRunModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   run: OrchestrationV2Run,
 ): ModelSelection {
