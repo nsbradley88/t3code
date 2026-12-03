@@ -70,15 +70,22 @@ it.effect.each(
       [true, "settled only"],
       [false, "during continuation"],
       ["question", "during delivery"],
+      [true, "after delivery", "agent-safe"],
     ] as const
-  ).map(([kind, timing]) => ({
+  ).map(([kind, timing, steering]) => ({
     mailbox: kind === true,
     question: kind === "question",
     timing,
+    agentSafe: steering === "agent-safe",
     label:
-      kind === "question" ? "delegated task question" : kind ? "mailbox notification" : "steering",
+      (kind === "question"
+        ? "delegated task question"
+        : kind
+          ? "mailbox notification"
+          : "steering") +
+      (steering === "agent-safe" ? " over tool-interrupting operator steering" : ""),
   })),
-)("delivers $label when completion wins $timing", ({ mailbox, question, timing }) =>
+)("delivers $label when completion wins $timing", ({ mailbox, question, timing, agentSafe }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
@@ -91,7 +98,8 @@ it.effect.each(
       turns: {
         ...CodexProviderCapabilitiesV2.turns,
         supportsActiveSteering: timing !== "without native steering",
-        activeSteeringInterruptsTools: timing === "with interrupting native steering",
+        activeSteeringInterruptsTools: agentSafe || timing === "with interrupting native steering",
+        ...(agentSafe ? { agentSteeringInterruptsTools: false } : {}),
       },
     };
     const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
@@ -2338,6 +2346,62 @@ it.effect("an agent's automatic send steers past another sender's queued message
         steered.map((text) => text.split("\n").at(-1)),
         ["urgent"],
       );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// A busy thread that keeps receiving agent messages stayed in one turn for hours: each auto
+// send steered past the queued work, so the queue never drained.
+it.effect.each([
+  { label: "an operator's queued message", createdBy: "user", explicitQueue: false },
+  { label: "another agent's explicitly queued run", createdBy: "agent", explicitQueue: true },
+] as const)("an agent's automatic send queues behind $label", ({ createdBy, explicitQueue }) =>
+  Effect.gen(function* () {
+    const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      `agent-auto-send-behind-${createdBy}`,
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const active = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.status === "running",
+      )!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-queued"),
+        threadId,
+        messageId: MessageId.make("message:queued"),
+        text: "queued",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        ...(explicitQueue ? { explicitQueue: true as const } : {}),
+        createdBy,
+        creationSource: createdBy === "user" ? "web" : "mcp",
+        ...(createdBy === "agent" ? { senderThreadId: ThreadId.make("thread:sender-a") } : {}),
+      });
+      yield* worker.drain();
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-auto"),
+        threadId,
+        messageId: MessageId.make("message:auto"),
+        text: "auto",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: active.id },
+        deliveryIntent: "auto",
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: ThreadId.make("thread:sender-c"),
+      });
+      yield* worker.drain();
+
+      assert.lengthOf(started, 1);
+      assert.deepEqual(steered, []);
+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      assert.lengthOf(queued, 2);
     }).pipe(Effect.provide(layer));
   }),
 );

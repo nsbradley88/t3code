@@ -74,6 +74,7 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
   isRuntimeModeAbove,
+  supportsNativeSubagentStop,
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
@@ -1116,7 +1117,7 @@ function followsCurrentConversation(
   );
 }
 
-function queuedRunModelSelection(
+export function queuedRunModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   run: OrchestrationV2Run,
 ): ModelSelection {
@@ -8043,16 +8044,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       dispatchMode = { type: "queue_after_active" };
     }
-    // An agent's automatic send must not overtake its own earlier message still queued
-    // (e.g. behind /compact), or the agent receives them out of send order. A message it
-    // explicitly queued as a later turn is no such barrier.
+    // An agent's auto send keeps its own send order (e.g. behind /compact) and may pass another
+    // agent's auto-queued message, but never jumps other queued work, or a busy thread's turn
+    // never ends and its queue never drains.
     if (
       command.deliveryIntent === "auto" &&
       command.createdBy === "agent" &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       const queuedRuns = projection.runs.filter(
-        (run) => run.status === "queued" && run.queueHeld !== true && run.explicitQueue !== true,
+        (run) => run.status === "queued" && run.queueHeld !== true,
       );
       if (queuedRuns.length > 0) {
         const queuedMessages = yield* projectionStore
@@ -8061,12 +8062,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             queuedRuns.map((run) => run.userMessageId),
           )
           .pipe(mapDispatchError(command));
-        if (
-          [...queuedMessages.values()].some(
-            (message) =>
-              message.createdBy === "agent" && message.senderThreadId === command.senderThreadId,
-          )
-        ) {
+        const holdsAutoSend = (run: OrchestrationV2Run) => {
+          const message = queuedMessages.get(run.userMessageId);
+          if (message?.createdBy !== "agent") return true;
+          if (message.senderThreadId === command.senderThreadId) return run.explicitQueue !== true;
+          return run.explicitQueue === true;
+        };
+        if (queuedRuns.some(holdsAutoSend)) {
           dispatchMode = { type: "queue_after_active" };
         }
       }
@@ -8294,7 +8296,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (
           Option.isSome(session) &&
           session.value.providerSession.capabilities.turns.supportsActiveSteering &&
-          session.value.providerSession.capabilities.turns.activeSteeringInterruptsTools !== true &&
+          (session.value.providerSession.capabilities.turns.agentSteeringInterruptsTools ??
+            session.value.providerSession.capabilities.turns.activeSteeringInterruptsTools) !==
+            true &&
           !(yield* stopReachedRun(command, command.threadId, active.id))
         ) {
           dispatchMode = { type: "steer_active", targetRunId: active.id };
@@ -14695,7 +14699,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       subagent === undefined ||
       subagent.runId !== command.runId ||
       subagent.origin !== "provider_native" ||
-      subagent.driver !== "claudeAgent" ||
+      !supportsNativeSubagentStop(subagent.driver) ||
       subagent.nativeTaskRef?.strength !== "strong" ||
       subagent.nativeTaskRef.nativeId === null
     ) {

@@ -9,6 +9,7 @@ T3 Connect links your host to your other devices without router port-forwarding.
 - **Desktop host**: Open **Settings → Sharing & access**, sign in, and turn on **T3 Connect** (note: closing the desktop app's last window stops its local server—use the [background service](./background-service.md) for unattended access).
 - **CLI / headless host**: Run `t3 up` (or `t3 connect` / `t3 up --connect --lan --yes` for non-interactive scripts) and complete the printed sign-in link on any device. Check status with `t3 status [--json]`.
 - **Other devices**: Sign in to the same T3 Connect account and pick the environment.
+- **Source builds**: Copy `.env.example` to `.env` in the repository root before building. It holds the public identifiers official releases use (no secrets); without them the build hides T3 Connect sign-in. See [Connect setup](../operations/02_connect-setup.md).
 
 ### Approve new devices
 

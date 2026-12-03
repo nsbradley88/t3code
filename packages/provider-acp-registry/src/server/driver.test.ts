@@ -1,8 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import { FetchHttpClient } from "effect/http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AcpRegistryOperationError,
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -11,7 +14,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { toCustomModelSetting } from "@t3tools/shared/model";
-import { AcpRegistrySettings } from "../settings.ts";
+import { AcpRegistrySettings, CopilotSettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -26,6 +29,7 @@ import * as Stream from "effect/Stream";
 
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
+import { resolveCopilotEnvironment } from "./copilotHost.ts";
 import {
   AcpRegistryDriver,
   applyAcpRegistryAvailableCommands,
@@ -35,6 +39,7 @@ import {
   checkAcpRegistryProviderStatus,
   isAcpRegistryCacheValid,
   updateAcpRegistryEnrichmentCache,
+  CopilotDriver,
 } from "./driver.ts";
 import {
   acpRegistryAdvertisesModelCatalog,
@@ -163,6 +168,82 @@ describe("acpRegistrySnapshotReadiness", () => {
         probe: { probe: withoutVersion, slashCommands: [], skills: [] },
       }).version,
     ).toBeNull();
+  });
+
+  it("keeps Copilot launch configuration local and preserves its identity through auth failures", () => {
+    const config = CopilotDriver.defaultConfig();
+    expect(config).toMatchObject({
+      enabled: false,
+      source: "local",
+      commandPath: "copilot",
+      commandArgs: ["--acp"],
+      githubHost: "github.com",
+    });
+    const decodeCopilot = Schema.decodeUnknownSync(CopilotSettings);
+    expect(() => decodeCopilot({ source: "registry" })).toThrow();
+    expect(() => decodeCopilot({ commandArgs: ["--allow-all"] })).toThrow();
+    for (const githubHost of ["github.com", "example.ghe.com", "EXAMPLE.GHE.COM"]) {
+      expect(decodeCopilot({ githubHost }).githubHost).toBe(githubHost);
+    }
+    for (const githubHost of [
+      "",
+      "*.ghe.com",
+      "https://example.ghe.com",
+      "example.ghe.com/login",
+      "example.ghe.com.evil.test",
+      "github.com@evil.test",
+      "-example.ghe.com",
+      "example-.ghe.com",
+      "git.example.internal",
+      `${"a".repeat(64)}.ghe.com`,
+    ]) {
+      expect(() => decodeCopilot({ githubHost })).toThrow();
+    }
+    const environment = {
+      GH_HOST: "git.example.internal",
+      COPILOT_GH_HOST: "old.ghe.com",
+      COPILOT_GITHUB_TOKEN: "test-token",
+    };
+    expect(
+      resolveCopilotEnvironment(decodeCopilot({ githubHost: "EXAMPLE.GHE.COM" }), environment),
+    ).toEqual({ ...environment, COPILOT_GH_HOST: "example.ghe.com" });
+    expect(resolveCopilotEnvironment(config, environment)).toEqual({
+      ...environment,
+      COPILOT_GH_HOST: "github.com",
+    });
+    expect(environment.COPILOT_GH_HOST).toBe("old.ghe.com");
+    const snapshot = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      driverKind: ProviderDriverKind.make("copilot"),
+      settings: { ...config, enabled: true },
+      checkedAt: "2026-08-13T10:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "",
+        version: null,
+        distribution: "local",
+      },
+      probeError: new AcpRegistryOperationError({
+        reason: "authentication_failed",
+        message: "Authentication required.",
+        authMethods: [
+          {
+            id: "github",
+            name: "Sign in with GitHub",
+            type: "terminal",
+            description: null,
+            command: "copilot login",
+          },
+        ],
+      }),
+    });
+    expect(snapshot).toMatchObject({
+      driver: "copilot",
+      supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+      installed: true,
+      setup: { canAuthenticate: true },
+      auth: { status: "unauthenticated", label: "Sign in with GitHub" },
+    });
   });
 
   it("treats a live empty command advertisement as an authoritative replacement", () => {
@@ -1049,7 +1130,8 @@ const driverLayer = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
       ProviderEventLoggers.NoOpProviderEventLoggers,
     ),
   ),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+  Layer.provideMerge(ProviderLatestVersions.layer),
 );
 
 it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) => {

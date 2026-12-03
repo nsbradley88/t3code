@@ -2429,7 +2429,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   },
                 }),
                 providerRegistryLayer(providers),
-                adapterRegistryLayer([codexInstanceId, opencodeInstanceId]),
+                adapterRegistryLayer(providers.map((provider) => provider.instanceId)),
                 Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
                 Layer.mock(SecretRequests.SecretRequests)({}),
                 Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -2487,6 +2487,22 @@ describe("OrchestratorMcpService provider resolution", () => {
           listing(yield* capabilitiesWith(undefined, named)).map((entry) => entry.models),
           [["gpt-6"]],
         );
+      }),
+    );
+
+    it.effect("lists all of Copilot's current models", () =>
+      Effect.gen(function* () {
+        const slugs = Array.from({ length: 12 }, (_, index) => `copilot-m${index + 1}`);
+        const copilot: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: ProviderInstanceId.make("copilot"),
+            driver: ProviderDriverKind.make("copilot"),
+          }),
+          models: slugs.map((slug) => model(slug)),
+        };
+        assert.deepEqual(listing(yield* capabilitiesWith(undefined, [copilot])), [
+          { id: copilot.instanceId, models: slugs, omitted: 0 },
+        ]);
       }),
     );
 

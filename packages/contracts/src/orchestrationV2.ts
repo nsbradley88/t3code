@@ -376,6 +376,9 @@ export const OrchestrationV2TurnCapabilities = Schema.Struct({
   supportsActiveSteering: Schema.Boolean,
   // Some native steering mechanisms cancel pending tools before consuming the message.
   activeSteeringInterruptsTools: Schema.optional(Schema.Boolean),
+  // Whether a steer from another agent or the server (a thread message, a delegated-task
+  // notification) cancels pending tools. Defaults to activeSteeringInterruptsTools when absent.
+  agentSteeringInterruptsTools: Schema.optional(Schema.Boolean),
   // Some take text only, so a steer with attachments restarts the turn instead.
   activeSteeringAcceptsAttachments: Schema.optional(Schema.Boolean),
   // Only where a steer leaves a running automatic compaction intact; otherwise clients queue.
@@ -1107,6 +1110,10 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
   stopCount: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
+
+/** These drivers' adapters implement `stopSubagent`, so one native subagent stops on its own. */
+export const supportsNativeSubagentStop = (driver: string): boolean =>
+  driver === "claudeAgent" || driver === "copilot";
 
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,

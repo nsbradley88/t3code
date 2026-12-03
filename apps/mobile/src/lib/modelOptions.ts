@@ -16,6 +16,8 @@ import type {
 import {
   isManagedDriverAllowed,
   isProviderDriverKind,
+  PROVIDER_DISPLAY_NAMES,
+  ProviderDriverKind,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import {
@@ -78,6 +80,9 @@ function providerDisplayLabel(provider: {
   if (provider.displayName) return provider.displayName;
   if (provider.driver === "codex") return "Codex";
   if (provider.driver === "claudeAgent") return "Claude";
+  if (provider.driver === "copilot") {
+    return PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("copilot")] ?? provider.instanceId;
+  }
   if (provider.driver === "pi") return "Pi";
   return provider.instanceId;
 }

@@ -8,7 +8,9 @@ import {
   type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
-import { AcpRegistrySettings } from "../settings.ts";
+import { AcpRegistrySettings, CopilotSettings } from "../settings.ts";
+import { resolveCopilotEnvironment } from "./copilotHost.ts";
+import { COPILOT_SUPPORTED_RUNTIME_MODES } from "./copilotModes.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Clock from "effect/Clock";
@@ -18,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
@@ -27,7 +30,9 @@ import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import { causeErrorTag } from "@t3tools/shared/observability";
+import { makeAcpRegistryAdapterDriver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
 import { makeAcpRegistryTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -35,13 +40,21 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
+  type ProviderDriverCreateInput,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import {
   providerModelsFromSettings,
   providerProbeEnvironment,
 } from "@t3tools/provider-core/server/snapshotProbe";
-import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import {
+  enrichProviderSnapshotWithVersionAdvisory,
+  makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
+  resolveProviderMaintenanceCapabilitiesEffect,
+} from "@t3tools/provider-core/server/maintenanceResolver";
+import { COPILOT_MAINTENANCE, probeCopilotVersion } from "./copilotMaintenance.ts";
+import { makeCopilotTextGeneration } from "./copilotTextGeneration.ts";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -65,6 +78,8 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistryAuth from "./auth.ts";
 import * as AcpRegistryAuthenticationState from "./authenticationState.ts";
+import { copilotUsageReader } from "./copilotUsage.ts";
+import { readCopilotAccount, type CopilotAccount } from "./copilotUsageLimits.ts";
 import {
   acpRegistryCurrentModelOptions,
   acpRegistryModelsToDiscover,
@@ -73,7 +88,6 @@ import {
 } from "./learnedModelOptions.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
-const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
 // Cache only successful authenticated probes so sign-in changes remain visible.
 const PROBE_SUCCESS_TTL_MS = 15 * 60 * 1_000;
 const PROBE_PROVISIONAL_TTL_MS = 30 * 1_000;
@@ -140,10 +154,6 @@ export function updateAcpRegistryEnrichmentCache(input: {
   };
 }
 const EMPTY_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
-const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
-  provider: DRIVER_KIND,
-  packageName: null,
-});
 
 function modelsFromDiscovery(
   discovery:
@@ -263,6 +273,7 @@ function acpRegistrySnapshotReadiness(
 }
 
 interface SnapshotIdentity {
+  readonly driverKind?: ProviderDriverKind;
   readonly instanceId: ProviderInstance["instanceId"];
   readonly displayName: string | undefined;
   readonly accentColor: string | undefined;
@@ -290,7 +301,10 @@ function baseSnapshot(
         officialAcpRegistryIconUrlForAgentId(input.settings.agentId));
   return {
     instanceId: input.instanceId,
-    driver: DRIVER_KIND,
+    driver: input.driverKind ?? DRIVER_KIND,
+    ...(input.driverKind === "copilot"
+      ? { supportedRuntimeModes: [...COPILOT_SUPPORTED_RUNTIME_MODES] }
+      : {}),
     ...(input.displayName ? { displayName: input.displayName } : {}),
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     ...(iconUrl ? { iconUrl } : {}),
@@ -433,8 +447,8 @@ const buildInitialAcpRegistrySnapshot = Effect.fn("AcpRegistryDriver.buildInitia
       status: "warning",
       auth: { status: "unknown" },
       message: input.settings.enabled
-        ? "Checking ACP Registry agent readiness..."
-        : "ACP Registry is disabled in T3 Code settings.",
+        ? `Checking ${input.driverKind === "copilot" ? "GitHub Copilot" : "ACP Registry agent"} readiness...`
+        : `${input.driverKind === "copilot" ? "GitHub Copilot" : "ACP Registry"} is disabled in T3 Code settings.`,
     });
   },
 );
@@ -610,26 +624,39 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
 export type AcpRegistryDriverEnv =
   | AcpRegistryAdapterV2DriverEnv
   | Digest.Digest
-  | ProviderHost.ProviderHost;
+  | HttpClient.HttpClient
+  | ProviderHost.ProviderHost
+  | ProviderLatestVersions.ProviderLatestVersions;
 
-export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryDriverEnv> = {
-  driverKind: DRIVER_KIND,
-  metadata: {
-    displayName: "ACP Registry",
-    snapshotOmitsDisplayName: true,
-    supportsMultipleInstances: true,
-    hasDefaultInstance: false,
-  },
-  configSchema: AcpRegistrySettings,
-  defaultConfig: () => decodeSettings({}),
-  create: Effect.fn("AcpRegistryDriver.create")(function* ({
+function makeAcpProviderDriver<Config extends AcpRegistrySettings>(
+  DRIVER_KIND: ProviderDriverKind,
+  displayName: string,
+  configSchema: Schema.Codec<Config, unknown>,
+  hasDefaultInstance: boolean,
+  snapshotOmitsDisplayName: boolean,
+  configureEnvironment: (config: Config, environment: NodeJS.ProcessEnv) => NodeJS.ProcessEnv = (
+    _config,
+    environment,
+  ) => environment,
+): ProviderDriver<Config, AcpRegistryDriverEnv> {
+  const adapterDriver = makeAcpRegistryAdapterDriver(
+    DRIVER_KIND,
+    configSchema,
+    configureEnvironment,
+  );
+  const isCopilot = DRIVER_KIND === "copilot";
+  const manualMaintenance = makeManualOnlyProviderMaintenanceCapabilities({
+    provider: DRIVER_KIND,
+    packageName: null,
+  });
+  const create = Effect.fn("AcpRegistryDriver.create")(function* ({
     instanceId,
     displayName,
     accentColor,
     environment,
     enabled,
     config,
-  }) {
+  }: ProviderDriverCreateInput<Config>) {
     const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
     const runtimeCoordinator = yield* Effect.serviceOption(
       AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
@@ -649,39 +676,44 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const path = yield* Path.Path;
     const hostEnvironment = yield* HostProcess.Environment;
     const host = yield* ProviderHost.ProviderHost;
+    const httpClient = yield* HttpClient.HttpClient;
+    const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
     });
     const identity = {
+      driverKind: DRIVER_KIND,
       instanceId,
       displayName,
       accentColor,
       continuationKey: continuationIdentity.continuationKey,
     };
     const effectiveConfig = { ...config, enabled } satisfies AcpRegistrySettings;
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(
-      environment,
-      hostEnvironment,
-    );
-    const orchestrationAdapter = yield* AcpRegistryAdapterV2Driver.create({
-      instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
+    const processEnvironment = configureEnvironment(
       config,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build ACP Registry orchestration adapter.",
-            cause,
-          }),
-      ),
+      yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
     );
+    const orchestrationAdapter = yield* adapterDriver
+      .create({
+        instanceId,
+        displayName,
+        accentColor,
+        environment,
+        enabled,
+        config,
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: "Failed to build ACP Registry orchestration adapter.",
+              cause,
+            }),
+        ),
+      );
     const readinessInput = {
       ...identity,
       settings: effectiveConfig,
@@ -695,6 +727,28 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         environment,
         processEnvironment,
       });
+    const resolveMaintenance = isCopilot
+      ? yield* makeCachedProviderMaintenanceResolution(
+          resolveProviderMaintenanceCapabilitiesEffect(COPILOT_MAINTENANCE, {
+            binaryPath: effectiveConfig.commandPath,
+            env: processEnvironment,
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
+        )
+      : () => Effect.succeed(manualMaintenance);
+    // Advisories are computed in the background and stamped onto later snapshots.
+    const versionAdvisoryRef = yield* Ref.make<ServerProvider["versionAdvisory"]>(undefined);
+    const withCopilotVersion = (provider: ServerProvider) =>
+      !isCopilot || !provider.installed || provider.version !== null
+        ? Effect.succeed(provider)
+        : probeCopilotVersion(effectiveConfig, host.paths.cwd, processEnvironment).pipe(
+            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.map((version) => (version === null ? provider : { ...provider, version })),
+          );
     // Refreshes rebuild the snapshot from the probe, so per-model options
     // reported by sessions and probe discovery are kept here and on disk.
     const learnedModelOptions = yield* makeAcpRegistryLearnedModelOptionsStore({
@@ -726,21 +780,47 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       return builtIn.length === 0 || (builtIn.length === 1 && builtIn[0]?.slug === "default");
     };
     const clearLearnedModels = learnedModelOptions.clear;
+    const readAccount =
+      DRIVER_KIND === "copilot"
+        ? readCopilotAccount(processEnvironment).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(HttpClient.HttpClient, httpClient),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          )
+        : undefined;
+    const account = yield* Ref.make<CopilotAccount | undefined>(undefined);
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
-      input: ServerProvider,
+      snapshotInput: ServerProvider,
     ) {
+      const versionAdvisory = yield* Ref.get(versionAdvisoryRef);
+      const input =
+        versionAdvisory !== undefined && versionAdvisory.currentVersion === snapshotInput.version
+          ? { ...snapshotInput, versionAdvisory }
+          : snapshotInput;
       if (input.auth.status === "unauthenticated") {
         yield* confirmedAuthentication.set(false);
         yield* Ref.set(lastAcceptedCatalog, null);
       }
       if (input.installed) yield* learnedModelOptions.setVersion(input.version);
-      const provider =
+      const authenticated =
         input.enabled &&
         input.installed &&
         input.auth.status === "unknown" &&
         (yield* confirmedAuthentication.get)
           ? { ...input, auth: { ...input.auth, status: "authenticated" as const } }
           : input;
+      const currentAccount = yield* Ref.get(account);
+      const provider =
+        currentAccount === undefined
+          ? authenticated
+          : {
+              ...authenticated,
+              ...(currentAccount.plan && authenticated.auth.status !== "unauthenticated"
+                ? { auth: { ...authenticated.auth, label: currentAccount.plan } }
+                : {}),
+              usageLimits: currentAccount.usageLimits,
+            };
       const withAcceptedFallback = Effect.fnUntraced(function* (candidate: ServerProvider) {
         const learned = yield* learnedModelOptions.get;
         const accepted = yield* Ref.get(lastAcceptedCatalog);
@@ -790,6 +870,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
               : provider,
           ),
         ),
+      ),
+      Effect.flatMap(withCopilotVersion),
+      Effect.tap((provider) =>
+        readAccount !== undefined && provider.enabled && provider.installed
+          ? readAccount.pipe(Effect.flatMap((next) => Ref.set(account, next)))
+          : Effect.void,
       ),
       Effect.flatMap(withLiveRuntimeState),
     );
@@ -849,6 +935,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(SecureRandom.SecureRandom, random),
+        Effect.flatMap(withCopilotVersion),
       );
       return { provider, modelsFromModelSelect: yield* Ref.get(modelsFromSelectRef) };
     });
@@ -988,14 +1075,23 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const snapshot = yield* makeManagedServerProvider<
       ProviderSnapshotSettings<AcpRegistrySettings>
     >({
-      resolveMaintenance: () => Effect.succeed(MAINTENANCE),
+      resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
+      ...(readAccount === undefined
+        ? {}
+        : {
+            checkUsageLimits: readAccount.pipe(
+              Effect.tap((next) => Ref.set(account, next)),
+              Effect.map((next) => next.usageLimits),
+            ),
+          }),
       enrichSnapshot: Effect.fn("enrichSnapshot")(function* ({
+        settings,
         snapshot,
         getSnapshot,
         publishSnapshot,
@@ -1083,7 +1179,40 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             }),
           ),
         );
-        if (Option.isNone(runtimeCoordinator)) return yield* publishEnrichment;
+        const publishVersionAdvisory = isCopilot
+          ? resolveMaintenance().pipe(
+              Effect.flatMap((capabilities) =>
+                enrichProviderSnapshotWithVersionAdvisory(targetSnapshot, capabilities, {
+                  enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
+                }),
+              ),
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+              Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
+              Effect.flatMap(({ versionAdvisory }) =>
+                liveSnapshotSemaphore.withPermit(
+                  Ref.set(versionAdvisoryRef, versionAdvisory).pipe(
+                    Effect.andThen(getSnapshot),
+                    Effect.flatMap((current) =>
+                      current.version === versionAdvisory?.currentVersion
+                        ? publishSnapshot({ ...current, versionAdvisory })
+                        : Effect.void,
+                    ),
+                  ),
+                ),
+              ),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("GitHub Copilot version advisory enrichment failed", {
+                  errorTag: causeErrorTag(cause),
+                }),
+              ),
+            )
+          : Effect.void;
+        if (Option.isNone(runtimeCoordinator)) {
+          return yield* Effect.all([publishEnrichment, publishVersionAdvisory], {
+            concurrency: "unbounded",
+            discard: true,
+          });
+        }
 
         const publishLiveCommands = runtimeCoordinator.value.watchAvailableCommands(
           instanceId,
@@ -1153,7 +1282,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             ),
         );
         yield* Effect.all(
-          [publishEnrichment, publishLiveCommands, publishLiveConfiguration, publishUrlAuthAction],
+          [
+            publishEnrichment,
+            publishLiveCommands,
+            publishLiveConfiguration,
+            publishUrlAuthAction,
+            publishVersionAdvisory,
+          ],
           {
             concurrency: "unbounded",
             discard: true,
@@ -1251,11 +1386,18 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         )
         .pipe(Effect.andThen(hasRegistryAgent ? catalog.invalidateIndex() : Effect.void)),
       orchestrationAdapter,
-      textGeneration: yield* makeAcpRegistryTextGeneration({
-        instanceId,
-        settings: effectiveConfig,
-        environment: processEnvironment,
-      }),
+      // Copilot's one-shot CLI mode runs with no tools and no saved session.
+      textGeneration: isCopilot
+        ? yield* makeCopilotTextGeneration(effectiveConfig, processEnvironment).pipe(
+            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          )
+        : yield* makeAcpRegistryTextGeneration({
+            instanceId,
+            settings: effectiveConfig,
+            environment: processEnvironment,
+          }),
       acpSessionManagement: {
         listSessions: ({ cwd, cursor }) =>
           provideAcpManagementServices(
@@ -1375,5 +1517,37 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         },
       },
     } satisfies ProviderInstance;
-  }),
+  });
+  return {
+    driverKind: DRIVER_KIND,
+    metadata: {
+      displayName,
+      snapshotOmitsDisplayName,
+      supportsMultipleInstances: true,
+      hasDefaultInstance,
+    },
+    configSchema,
+    defaultConfig: () => Schema.decodeSync(configSchema)({}),
+    create,
+  };
+}
+
+export const AcpRegistryDriver = makeAcpProviderDriver(
+  DRIVER_KIND,
+  "ACP Registry",
+  AcpRegistrySettings,
+  false,
+  true,
+);
+
+export const CopilotDriver: ProviderDriver<CopilotSettings, AcpRegistryDriverEnv, Path.Path> = {
+  ...makeAcpProviderDriver(
+    ProviderDriverKind.make("copilot"),
+    "GitHub Copilot",
+    CopilotSettings,
+    true,
+    false,
+    resolveCopilotEnvironment,
+  ),
+  usage: copilotUsageReader,
 };

@@ -11401,6 +11401,118 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect(
+    "starts a queued scheduled delivery and an unpinned message on the thread's later pick without switching back",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("runtime-layer-queued-scheduled-and-unpinned-later-pick");
+        const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        const agentMessageId = MessageId.make(`${threadId}:agent`);
+        const pickedSelection = { instanceId: alternateInstanceId, model: "gpt-5.5" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Scheduled and unpinned messages behind a pick",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:active`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:active`),
+          text: "Busy",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:scheduled`),
+          threadId,
+          messageId: scheduledMessageId,
+          scheduledTaskId: ScheduledTaskId.make(`${threadId}:task`),
+          text: "Scheduled prompt",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:agent`),
+          threadId,
+          messageId: agentMessageId,
+          text: "Message from another thread",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        // Stop holds the queue; a thread changes instance only while no run is active.
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make(`${threadId}:stop`),
+          threadId,
+          runId: active.id,
+          holdQueue: true,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make(`${threadId}:pick`),
+          threadId,
+          modelSelection: pickedSelection,
+        });
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`${threadId}:resume`),
+          threadId,
+        });
+        const startsOnPick = Effect.fn("startsOnPick")(function* (messageId: MessageId) {
+          yield* orchestrator.resumeQueuedRuns;
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const delivered = after.runs.find((run) => run.userMessageId === messageId)!;
+          assert.equal(delivered.status, "starting");
+          assert.deepEqual(delivered.modelSelection, pickedSelection);
+          assert.equal(
+            after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)
+              ?.providerInstanceId,
+            pickedSelection.instanceId,
+          );
+          assert.deepEqual(after.thread.modelSelection, pickedSelection);
+          assert.equal(after.thread.providerInstanceId, pickedSelection.instanceId);
+          return delivered;
+        });
+        const scheduled = yield* startsOnPick(scheduledMessageId);
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${scheduled.id}:completed`),
+              type: "run.updated",
+              threadId,
+              runId: scheduled.id,
+              occurredAt: now,
+              payload: { ...scheduled, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* startsOnPick(agentMessageId);
+      }),
+  );
+
+  it.effect(
     "starts a fresh scheduled delivery on a new provider thread after a provider switch",
     () =>
       Effect.gen(function* () {
